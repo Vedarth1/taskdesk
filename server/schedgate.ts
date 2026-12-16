@@ -15,13 +15,16 @@ export const SKIP_MARKER = 'TASKDESK_SKIP';
 const GATE_TIMEOUT = 60_000;
 const MAX_OUT = 4000;
 const SKIP_LINE = new RegExp(`^${SKIP_MARKER}\\b`, 'm');
+const COMPLETE_SKIP_LINE = new RegExp(`${SKIP_LINE.source}(?=[\\s\\S])`, 'm');
+const LINE_BREAK = /[\r\n\u2028\u2029]/;
 
-export type GateResult = { code: number | null; out: string; err: string; timedOut: boolean };
+// A trimmed result carries the marker decision from the original stdout boundaries.
+export type GateResult = { code: number | null; out: string; err: string; timedOut: boolean; skipMarker?: boolean };
 export type GateDecision = { run: false } | { run: true; note: string };
 
 /** What a gate's result means for the run (pure). */
 export function gateDecision(r: GateResult): GateDecision {
-  if ((!r.timedOut && r.code === SKIP_CODE) || SKIP_LINE.test(r.out)) return { run: false };
+  if ((!r.timedOut && r.code === SKIP_CODE) || (r.skipMarker ?? SKIP_LINE.test(r.out))) return { run: false };
   const out = r.out.trim().slice(-MAX_OUT);
   if (!r.timedOut && r.code === 0) return { run: true, note: out ? `\n\n[Taskdesk: the gate of this run printed:]\n${out}` : '' };
   const why = r.timedOut ? `did not finish in ${GATE_TIMEOUT / 1000} s` : `exited with ${r.code}`;
@@ -32,7 +35,7 @@ export function gateDecision(r: GateResult): GateDecision {
 /** A gate that went wrong, for the care failure log (care.ts; pure): a timeout, or an exit other than 0 (run) and 1 /
  *  TASKDESK_SKIP (skip). null: the gate worked. */
 export function gateFailure(r: GateResult): 'gate-timeout' | 'gate-error' | null {
-  if (r.code === SKIP_CODE || SKIP_LINE.test(r.out)) return null;
+  if (r.code === SKIP_CODE || (r.skipMarker ?? SKIP_LINE.test(r.out))) return null;
   if (r.timedOut) return 'gate-timeout';
   if (r.code === 0) return null;
   return 'gate-error';
@@ -56,11 +59,17 @@ export function runGate(cmd: string, cwd: string, owner: RunAsPerson | null, tas
     let out = '';
     let err = '';
     let timedOut = false;
+    let tailStartsMidLine: boolean | undefined;
+    let sawSkip = false;
     child.stdout?.setEncoding('utf8').on('data', (d: string) => {
       out += d;
-      if (out.length <= 64_000) return;
-      // A skip line the trim cuts off still counts: it stays in front of the kept end.
-      out = (SKIP_LINE.test(out) ? `${SKIP_MARKER}\n` : '') + out.slice(-64_000);
+      const cut = out.length - 64_000;
+      if (cut <= 0) return;
+      // Check discarded marker starts with enough following text to confirm the word boundary.
+      // A space protects a fragment at the start of a tail from matching as a new line.
+      sawSkip ||= COMPLETE_SKIP_LINE.test((tailStartsMidLine ? ' ' : '') + out.slice(0, cut + SKIP_MARKER.length));
+      tailStartsMidLine = !LINE_BREAK.test(out[cut - 1]);
+      out = out.slice(cut);
     });
     child.stderr?.setEncoding('utf8').on('data', (d: string) => (err = (err + d).slice(-8_000)));
     let settled = false;
@@ -70,7 +79,10 @@ export function runGate(cmd: string, cwd: string, owner: RunAsPerson | null, tas
       settled = true;
       clearTimeout(timer);
       clearTimeout(late);
-      resolve({ code, out, err, timedOut });
+      if (tailStartsMidLine === undefined) return resolve({ code, out, err, timedOut });
+      const skipMarker = sawSkip || SKIP_LINE.test((tailStartsMidLine ? ' ' : '') + out);
+      // Keep the existing marker prefix on long logs when stdout really said to skip.
+      resolve({ code, out: skipMarker ? `${SKIP_MARKER}\n${out}` : out, err, timedOut, skipMarker });
     };
     const timer = setTimeout(() => {
       timedOut = true;

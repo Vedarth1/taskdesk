@@ -12,7 +12,7 @@ fs.mkdirSync(process.env.TASKDESK_DATA, { recursive: true });
 
 const { gateDecision, runGate, gateFailure, isQuietEnd, workflowEnd, quietNote, doneBackToWorkflows, quietLineToHide } = await import('./schedgate.ts');
 const store = await import('./store.ts');
-const { tick } = await import('./runner.ts');
+const { gated, tick } = await import('./runner.ts');
 
 const r = (code: number | null, out = '', err = '', timedOut = false) => ({ code, out, err, timedOut });
 
@@ -53,6 +53,38 @@ test('runGate runs the command in a shell with its exit code and output', async 
 test('runGate: a TASKDESK_SKIP line survives a log longer than the output limit', async () => {
   const skipped = await runGate(`printf 'TASKDESK_SKIP\\n%300000s' x`, dir, null, 't1');
   assert.deepEqual(gateDecision(skipped), { run: false });
+});
+
+test('runGate uses actual line and word boundaries when trimming stdout', async () => {
+  const cases = [
+    { format: 'xTASKDESK_SKIP\\n%63985s', length: 64000, run: true },
+    { format: 'xTASKDESK_SKIP\\n%63986s', length: 64000, run: true },
+    { format: 'TASKDESK_SKIPx\\n%63986s', length: 64000, run: true },
+    { format: '\\nTASKDESK_SKIPx\\n%63985s', length: 64000, run: true },
+    { format: 'TASKDESK_SKIP\\n%63987s', length: 64014, run: false },
+    { format: 'checked\\r\\nTASKDESK_SKIP nothing\\r\\n%70000s', length: 64014, run: false },
+    { format: '%64000s\\nTASKDESK_SKIP', length: 64014, run: false },
+  ];
+  for (const { format, length, run } of cases) {
+    const result = await runGate(`printf '${format}' x; exit 2`, dir, null, 't1');
+    assert.equal(result.out.length, length, format);
+    assert.equal(gateDecision(result).run, run, format);
+    assert.equal(gateFailure(result), run ? 'gate-error' : null, format);
+  }
+});
+
+test('a long gate log cannot turn an inline TASKDESK_SKIP into a skipped run', async () => {
+  const task = store.createTask({ prompt: 'check', cwd: dir, model: 'opus' });
+  // The 64,001-character output loses only the initial x when the tail is kept.
+  const job = { id: 'j', cron: '0 * * * *', prompt: 'check', nextRunAt: 1, gate: "printf 'xTASKDESK_SKIP\\n%63986s' x" };
+  store.updateTask(task.id, { workflow: { jobs: [job] } });
+  try {
+    const launched: string[] = [];
+    await gated(task, job, runGate, (_, current) => { launched.push(current.id); });
+    assert.deepEqual(launched, [job.id]);
+  } finally {
+    store.deleteTask(task.id);
+  }
 });
 
 test('a due run whose gate says skip starts no turn and shows nothing', async () => {
@@ -253,7 +285,6 @@ test('runGate: a timed-out pipeline ends as a whole and does not keep the caller
 });
 
 test('a pending gate cannot start a paused, deleted or reconfigured routine', async () => {
-  const { gated } = await import('./runner.ts');
   const job = { id: 'one', cron: '0 9 * * *', prompt: 'check', gate: 'true', nextRunAt: 1 };
   for (const edit of [null, { paused: 1 }, { prompt: 'changed' }, { gate: 'false' }, { cron: '0 10 * * *' }, { title: 'renamed' }, {}]) {
     const task = store.createTask({ prompt: 'synthetic', cwd: dir, model: 'm' });
