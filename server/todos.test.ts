@@ -96,7 +96,13 @@ test('own to-dos and groups: add, find a group by name, edit, remove a group', (
   todos.removeGroup(null, p.id);
   assert.equal(todos.listTodos(null).todos.find((x) => x.id === t.id)?.group, undefined);
   todos.resetTodosCache();
-  assert.equal(todos.listTodos(null).groups.length, 1, 'saved to the file');
+  const { groups } = todos.listTodos(null);
+  assert.equal(groups.length, 1, 'saved to the file');
+  assert.equal(rules.cleanTodoFilter(p.id, null), p.id, 'keep the saved filter until groups load');
+  assert.equal(rules.cleanTodoFilter(p.id, groups), 'all', 'the selected group was removed');
+  assert.equal(rules.cleanTodoFilter(g.id, groups), g.id, 'another group was removed');
+  todos.removeGroup(null, g.id);
+  assert.equal(rules.cleanTodoFilter(g.id, todos.listTodos(null).groups), 'all', 'the last group was removed');
 });
 
 test('the timer: a reminder that is due goes out once, with the group in the text', () => {
