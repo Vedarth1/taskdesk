@@ -114,29 +114,22 @@ export function YourTodos({ tasks, all, onOpen, onTick, onError, mode, onPage, s
       return n;
     });
 
-  // A stale response missing a newly selected group would permanently clear its filter.
-  const loadSeq = useRef(0);
   const load = useCallback(() => {
-    const seq = ++loadSeq.current;
     api
       .todos(true)
       .then((r) => {
-        if (seq !== loadSeq.current) return;
         setOwn(r.todos);
         setGroups(r.groups);
+        setFilter((f) => {
+          const next = cleanTodoFilter(f, r.groups);
+          if (next !== f) store.set("todos:group", next);
+          return next;
+        });
         setFlipped(new Map());
         setRead("ok");
       })
-      .catch(() => {
-        if (seq === loadSeq.current) setRead((x) => (x === "ok" ? x : "failed"));
-      });
+      .catch(() => setRead((x) => (x === "ok" ? x : "failed")));
   }, []);
-  const updateGroups = (update: (list: TodoGroup[]) => TodoGroup[]) => {
-    // Discard responses that predate the edit, replacing the first load if still needed.
-    if (read === "loading") load();
-    else ++loadSeq.current;
-    setGroups(update);
-  };
   useEffect(() => {
     load();
     const on = () => load();
@@ -173,14 +166,10 @@ export function YourTodos({ tasks, all, onOpen, onTick, onError, mode, onPage, s
     store.set("todos:by", b);
   };
 
-  const pick = useCallback((g: string) => {
+  const pick = (g: string) => {
     setFilter(g);
     store.set("todos:group", g);
-  }, []);
-  useEffect(() => {
-    const next = cleanTodoFilter(filter, read === "ok" ? groups : null);
-    if (next !== filter) pick(next);
-  }, [filter, groups, read, pick]);
+  };
   const flip = (r: Row, done: boolean) => {
     setFlipped((m) => new Map(m).set(r.key, done));
     const own = r.own;
@@ -291,7 +280,7 @@ export function YourTodos({ tasks, all, onOpen, onTick, onError, mode, onPage, s
                     onDone={(g) => {
                       setAdding(false);
                       if (g) {
-                        updateGroups((l) => (l.some((x) => x.id === g.id) ? l : [...l, g]));
+                        setGroups((l) => (l.some((x) => x.id === g.id) ? l : [...l, g]));
                         pick(g.id);
                       }
                     }}
@@ -373,7 +362,7 @@ export function YourTodos({ tasks, all, onOpen, onTick, onError, mode, onPage, s
         <TodoEditor
           row={editing === "new" ? null : editing}
           groups={groups}
-          defaultGroup={groupOf(filter)?.id}
+          defaultGroup={filter !== "all" && filter !== "none" ? filter : undefined}
           onGroups={setGroups}
           onOpenTask={(t) => {
             setEditing(null);
@@ -390,8 +379,7 @@ export function YourTodos({ tasks, all, onOpen, onTick, onError, mode, onPage, s
       )}
       {manage && (
         <GroupsDialog
-          list={groups}
-          setList={updateGroups}
+          groups={groups}
           onClose={() => {
             setManage(false);
             load();
@@ -464,8 +452,7 @@ function TodoEditor({ row, groups, defaultGroup, onGroups, onOpenTask, agentTask
   const tr = useT();
   const [text, setText] = useState(row?.text ?? "");
   const [notes, setNotes] = useState(row?.notes ?? "");
-  const [chosenGroup, setChosenGroup] = useState<string>();
-  const group = chosenGroup ?? (row ? row.group : defaultGroup) ?? "";
+  const [group, setGroup] = useState<string>(row ? (row.group ?? "") : (defaultGroup ?? ""));
   const [day, setDay] = useState(row?.due ? row.due.slice(0, 10) : "");
   const [time, setTime] = useState(row?.due && hasTime(row.due) ? row.due.slice(11, 16) : "");
   const [remind, setRemind] = useState<number[]>(row?.remind ?? []);
@@ -538,7 +525,7 @@ function TodoEditor({ row, groups, defaultGroup, onGroups, onOpenTask, agentTask
               value={group}
               ariaLabel={tr("Group")}
               withIcon
-              onChange={(v) => (v === NEW_GROUP ? setNewGroup("") : setChosenGroup(v))}
+              onChange={(v) => (v === NEW_GROUP ? setNewGroup("") : setGroup(v))}
               options={[
                 { value: "", label: tr("None") },
                 ...groups.map((g) => ({ value: g.id, label: g.name, icon: <Dot color={g.color} /> })),
@@ -614,8 +601,9 @@ function TodoEditor({ row, groups, defaultGroup, onGroups, onOpenTask, agentTask
   );
 }
 
-function GroupsDialog({ list, setList, onClose, onError }: { list: TodoGroup[]; setList: (update: (list: TodoGroup[]) => TodoGroup[]) => void; onClose: () => void; onError: (m: string) => void }) {
+function GroupsDialog({ groups, onClose, onError }: { groups: TodoGroup[]; onClose: () => void; onError: (m: string) => void }) {
   const tr = useT();
+  const [list, setList] = useState(groups);
   useDialogKeys(onClose);
   const rename = (g: TodoGroup, name: string) => {
     if (!name.trim() || name.trim() === g.name) return;
