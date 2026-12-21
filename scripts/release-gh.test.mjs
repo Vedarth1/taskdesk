@@ -20,6 +20,19 @@ if (args[0] === 'release' && args[1] === 'create' && process.env.FAKE_GH_PUBLISH
 }
 const f = JSON.parse(fs.readFileSync(process.env.FAKE_GH_FIXTURE, 'utf8'))
 const path = process.argv[process.argv.length - 1]
+if (f.trace && (path === 'graphql' || path.includes('/statuses?'))) fs.appendFileSync(f.trace, path + '\\n')
+if (path === 'graphql') {
+  const query = args.find(a => a.startsWith('query='))
+  const ids = JSON.parse(query.slice(query.indexOf('['), query.indexOf(']') + 1))
+  const nodes = ids.map(id => {
+    const oid = id.slice(5)
+    if (oid === f.missing) return null
+    const s = f['repos/acme/app/commits/' + oid + '/statuses?per_page=30']?.[0]
+    return { oid, status: s ? { context: { state: s.state.toUpperCase(), description: s.description, createdAt: s.created_at } } : null }
+  })
+  fs.writeFileSync(1, JSON.stringify({ data: { nodes } }))
+  process.exit(0)
+}
 let v = f[path]
 // A branch's commits with since/until: the fixture's plain list (per_page=100), filtered by date as GitHub does.
 const parts = path.split('&')
@@ -28,7 +41,7 @@ const plain = when && parts[0] + '&per_page=100'
 if (!(path in f) && plain && plain in f) {
   const t = Date.parse(decodeURIComponent(when[1]))
   const list = f[plain].filter((c) => (when[0] === 'since' ? Date.parse(c.date) >= t : Date.parse(c.date) <= t))
-  v = when[0] === 'until' ? list.slice(0, Number(parts[2].split('=')[1])) : list
+  v = (when[0] === 'until' ? list.slice(0, Number(parts[2].split('=')[1])) : list).map(c => ({ ...c, node_id: 'node-' + c.sha }))
 } else if (!(path in f)) { process.stderr.write('gh: Not Found (HTTP 404) ' + path); process.exit(1) }
 // One page of a branch's commits unless --paginate, as GitHub gives it.
 const per = path.includes('/commits?sha=') && Number(new URLSearchParams(path.split('?')[1]).get('per_page'))
@@ -354,9 +367,23 @@ test('chat canary gate blocks beta and stable unless green within 24 h or explic
   }
 })
 
+test('the canary gate cannot skip a failed or missing head to reach an older green run', () => {
+  const fx = {
+    [`${R}/commits?sha=master&per_page=100`]: [{ sha: sha('b'), date: hoursAgo(1) }, { sha: sha('a'), date: hoursAgo(4) }],
+    [`${R}/commits/${sha('b')}/statuses?per_page=30`]: [{ state: 'failure', created_at: hoursAgo(1) }],
+    [`${R}/commits/${sha('a')}/statuses?per_page=30`]: canaryGreen,
+    [`${R}/issues?labels=chat-canary&state=open&per_page=100`]: [],
+  }
+  writeFileSync(fixture, JSON.stringify(fx))
+  assert.equal(canaryStatus().state, 'red')
+  writeFileSync(fixture, JSON.stringify({ ...fx, missing: sha('b') }))
+  assert.throws(() => canaryStatus(), /Incomplete GitHub response/)
+})
+
 test('the canary gate reads every commit of a busy day: a green run 120 merges back but inside 24 h counts', () => {
   const commits = Array.from({ length: 150 }, (_, i) => ({ sha: `d${String(i).padStart(39, '0')}`, date: hoursAgo(i * 0.15), subject: `D${i}` }))
   const fx = {
+    trace: join(dir, 'lookups'),
     [`${R}/commits?sha=master&per_page=100`]: [...commits, { sha: sha('q'), date: hoursAgo(30), subject: 'Old head' }],
     [`${R}/commits/${commits[120].sha}/statuses?per_page=30`]: canaryGreen,
     [`${R}/issues?labels=chat-canary&state=open&per_page=100`]: [],
@@ -364,6 +391,8 @@ test('the canary gate reads every commit of a busy day: a green run 120 merges b
   writeFileSync(fixture, JSON.stringify(fx))
   const found = canaryStatus({ commitSha: commits[0].sha })
   assert.equal(found.ok, true, found.reason)
+  assert.equal(found.commit, commits[120].sha)
+  assert.equal(readFileSync(fx.trace, 'utf8').trim().split('\n').length, 4) // target and three batches of up to 50
 })
 
 test('the canary gate looks back by time: a green run more than 15 commits back but inside 24 h counts, one before the window\'s first commit not', () => {

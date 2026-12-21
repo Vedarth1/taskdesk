@@ -27,8 +27,8 @@ function resolveBranch(branch) {
 }
 
 /** `gh api <path>` as JSON; null on 404. With `lines`, a --jq filter whose output lines are JSON values (paginated). */
-export function gh(path, { jq, paginate = false } = {}) {
-  const args = ['api', ...(paginate ? ['--paginate'] : []), ...(jq ? ['--jq', jq] : []), path]
+export function gh(path, { jq, paginate = false, query } = {}) {
+  const args = ['api', ...(paginate ? ['--paginate'] : []), ...(jq ? ['--jq', jq] : []), ...(query ? ['-f', `query=${query}`] : []), path]
   let out
   try {
     out = execFileSync('gh', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 64 << 20 })
@@ -78,7 +78,7 @@ export const branchCommits = (n = 60, branch = BRANCH) =>
  * a run inside the window can have tested. Paged, so a busy day with more than 100 merges is still read whole.
  */
 export function branchCommitsSince(since, branch = BRANCH) {
-  const jq = '.[] | {sha, date: .commit.committer.date, subject: (.commit.message | split("\n")[0])}'
+  const jq = '.[] | {sha, node_id, date: .commit.committer.date, subject: (.commit.message | split("\n")[0])}'
   const iso = new Date(since).toISOString()
   const inside = gh(`repos/${REPO}/commits?sha=${encodeURIComponent(branch)}&since=${iso}&per_page=100`, { paginate: true, jq }) ?? []
   const before = gh(`repos/${REPO}/commits?sha=${encodeURIComponent(branch)}&until=${iso}&per_page=1`, { jq }) ?? []
@@ -224,6 +224,25 @@ function canaryCommitStatus(sha) {
   return list[0] ? { ...list[0], sha } : null
 }
 
+/** Check branch heads newest first without a separate gh process and request for each merge. */
+function branchCanaryStatus(commits) {
+  const size = 50
+  for (let i = 0; i < commits.length; i += size) {
+    const batch = commits.slice(i, i + size)
+    const ids = JSON.stringify(batch.map(c => c.node_id))
+    const query = `{ nodes(ids: ${ids}) { ... on Commit { oid status { context(name: "chat-canary") { state description createdAt } } } } }`
+    const result = gh('graphql', { query })
+    const nodes = result?.data?.nodes
+    // A missing commit or partial response must never let an older green run through.
+    if (result?.errors?.length || batch.some((c, j) => nodes?.[j]?.oid !== c.sha)) throw new Error('Incomplete GitHub response for chat-canary statuses.')
+    for (const { oid, status } of nodes) {
+      const s = status?.context
+      if (s) return { sha: oid, state: s.state.toLowerCase(), description: s.description, created_at: s.createdAt }
+    }
+  }
+  return null
+}
+
 /**
  * Evaluates the 24 h chat-canary release gate (docs/RELEASING.md, "Release test strategy") using both the local
  * nightly report (`~/.taskdesk/chat-canary/latest/result.json`, when present) and GitHub's `chat-canary` commit
@@ -242,14 +261,7 @@ export function canaryStatus({ branch = BRANCH, commitSha = null, reportPath, ma
     // A run inside the window tested the branch head of its moment: a commit from inside the window,
     // or the newest one from before it (nothing merged since), so the walk stops after that one.
     const since = Date.now() - maxAgeHours * 3600_000
-    for (const c of branchCommitsSince(since, branch)) {
-      const older = c.date && Date.parse(c.date) < since
-      if (c.sha !== commitSha) {
-        commitStatus = canaryCommitStatus(c.sha)
-        if (commitStatus) break
-      }
-      if (older) break
-    }
+    commitStatus = branchCanaryStatus(branchCommitsSince(since, branch).filter(c => c.sha !== commitSha))
   }
   const issues = openIssues('chat-canary')
   return canaryGate({ report, commitStatus, openIssues: issues, maxAgeHours })
