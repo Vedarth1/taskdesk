@@ -223,15 +223,26 @@ export async function gmailLabels(person: string | null, s: InboxSource, fresh =
   }
 }
 
+type SearchResult = { ok: boolean; hits?: SearchHit[]; error?: string };
+const searchCache = new Map<string, { at: number; v: SearchResult }>();
+const searchInFlight = new Map<string, Promise<SearchResult>>();
+
 /** The whole mailbox of one channel, searched with its own search (Gmail's threads.list q, Slack's search.messages),
  *  as the person, read only (docs/inbox.md "Search"). The same query again within a minute is answered from memory. */
-const searchCache = new Map<string, { at: number; v: { ok: boolean; hits?: SearchHit[]; error?: string } }>();
-export async function searchInCode(person: string | null, s: InboxSource, q: string): Promise<{ ok: boolean; hits?: SearchHit[]; error?: string }> {
+export async function searchInCode(person: string | null, s: InboxSource, q: string): Promise<SearchResult> {
   if (!sendsInCode(s) || !q.trim()) return { ok: true, hits: [] };
   const key = `${person ?? ''}|${s.id}|${q}`;
   const hit = searchCache.get(key);
   if (hit && Date.now() - hit.at < 60_000) return hit.v;
-  let v: { ok: boolean; hits?: SearchHit[]; error?: string };
+  const pending = searchInFlight.get(key);
+  if (pending) return pending;
+  const run = searchMailbox(person, s, q, key).finally(() => searchInFlight.delete(key));
+  searchInFlight.set(key, run);
+  return run;
+}
+
+async function searchMailbox(person: string | null, s: InboxSource, q: string, key: string): Promise<SearchResult> {
+  let v: SearchResult;
   try {
     v = (await kit(person, { search: { channel: s.channel, connector: s.connector, account: s.account, q } })) as typeof v;
   } catch (e) {

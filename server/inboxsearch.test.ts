@@ -137,8 +137,11 @@ test('search: a Gmail quota error leaves Slack available and a recovered search 
   assert.equal(failed.errors[0].source, gmail.id);
 
   limited = '/threads/known1';
-  const interrupted = await search();
+  asked.length = 0;
+  const [interrupted, repeated] = await Promise.all([search(), search()]);
   limited = '';
+  assert.deepEqual(repeated, interrupted);
+  assert.equal(asked.filter((p) => p.includes('/threads?')).length, 1, 'overlapping searches share one Gmail lookup');
   const recovered = await search();
   assert.deepEqual(gmailHits(interrupted), ['far1']);
   assert.deepEqual(gmailHits(recovered), ['known1', 'far1']);
